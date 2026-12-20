@@ -122,6 +122,7 @@ The plugin matches Deadlock's default mouse settings:
 | `sensitivity` | `0.4` | `FRAMEWARP_SENSITIVITY` |
 | `m_yaw` | `0.022` deg/count | `FRAMEWARP_MYAW` |
 | `m_pitch` | `0.022` deg/count | `FRAMEWARP_MPITCH` |
+| warp strength | `1.0` (0 = off, 0.5 = half rotation) | `FRAMEWARP_STRENGTH` |
 | log path | `framewarp.log` beside plugin | `FRAMEWARP_LOG` |
 
 If you change your in-game sensitivity, set `FRAMEWARP_SENSITIVITY` in the game's environment (for example in Steam launch options or your launcher script) so the warp rotation matches what the game camera will actually do.
@@ -160,7 +161,7 @@ See [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) for the reverse-engineering d
 
 1. OptiScaler's `Reprojection_Vk` already implements a late-latched reprojection pass around Vulkan present, driven by mouse deltas from `RawInputHook` / `InputCollection`.
 2. On Vulkan, its upscaler-input path was missing a camera basis, never reset the mouse delta slots, and left mouse calibration at 1 pixel-angle per count.
-3. `framewarp.asi` hooks four internal OptiScaler functions to supply an orthonormal camera basis, prepare the next frame's mouse-delta baseline, write Deadlock's mouse calibration into `ReprojectionParams`, and keep the game's SDL3 raw input working (feeding `InputCollection` from `GetRawInputBuffer`).
+3. `framewarp.asi` hooks four internal OptiScaler functions to supply an orthonormal camera basis, reset the mouse-delta baseline at `StartNewFrame` (so only post-render input is warped; no double rotation), write Deadlock's mouse calibration into `ReprojectionParams`, and keep the game's SDL3 raw input working (feeding `InputCollection` from `GetRawInputBuffer`).
 
 ## Repository layout
 

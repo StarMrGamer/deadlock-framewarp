@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.1.0";
+constexpr const char* kVersion = "0.2.1";
 
 constexpr uint32_t kRvaFilloutReprojectionData = 0x083d40;
 constexpr uint32_t kRvaStartNewFrame = 0x0836d0;
@@ -53,6 +53,7 @@ char g_logPath[MAX_PATH] = {};
 float g_sensitivity = 0.4f;
 float g_mYaw = 0.022f;
 float g_mPitch = 0.022f;
+float g_strength = 1.0f;
 
 float readEnvFloat(const char* name, float def) {
     char buf[64] = {};
@@ -203,15 +204,15 @@ volatile long g_snf_count = 0;
 
 uint64_t __fastcall hk_start_new_frame(void* self) {
     uint64_t ret = g_orig_start_new_frame ? g_orig_start_new_frame(self) : 0;
-    // StartNewFrame runs at the upscaler pass near the end of the frame. Reset the
-    // slot for the NEXT frame here, so that frame's late-latched delta covers a full
-    // frame of mouse input (from this frame's render end through the next present)
-    // instead of only the tiny tail between upscaler evaluate and present.
-    if (ret == 1) start_collecting_for_frame(1);
-    start_collecting_for_frame(ret + 1);
+    // StartNewFrame runs at the upscaler pass near the end of the frame, after the
+    // game's simulation tick / camera update. Reset this frame's slot here. Input
+    // arriving during the GPU render (until the warp shader executes) is picked up
+    // by the GPU-visible live sink; input already used by this frame's camera is not
+    // double-counted (which made the mouse feel too fast / overshoot).
+    start_collecting_for_frame(ret);
     long n = InterlockedIncrement(&g_snf_count);
     if (n <= 2) logv("StartNewFrame -> frame %llu (prepared %llu)", static_cast<unsigned long long>(ret),
-                     static_cast<unsigned long long>(ret + 1));
+                     static_cast<unsigned long long>(ret));
     return ret;
 }
 
@@ -239,12 +240,12 @@ bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, 
             const float kYaw = (g_mYaw * g_sensitivity * degToRad) / pa;
             const float kPitch = (g_mPitch * g_sensitivity * degToRad) / pa;
             float* cal = reinterpret_cast<float*>(p + 0x80);
-            cal[0] = kYaw;
+            cal[0] = kYaw * g_strength;
             cal[1] = 0.0f;
             cal[2] = 0.0f;
             // Windows raw mouse lLastY is positive downward, while the synthetic
             // basis' pitch direction is inverted, so pitch uses the negated scale.
-            cal[3] = -kPitch;
+            cal[3] = -kPitch * g_strength;
 
             long n = InterlockedIncrement(&g_dispatch_count);
             if (n <= 2)
@@ -430,6 +431,7 @@ bool install() {
     g_sensitivity = readEnvFloat("FRAMEWARP_SENSITIVITY", g_sensitivity);
     g_mYaw = readEnvFloat("FRAMEWARP_MYAW", g_mYaw);
     g_mPitch = readEnvFloat("FRAMEWARP_MPITCH", g_mPitch);
+    g_strength = readEnvFloat("FRAMEWARP_STRENGTH", g_strength);
 
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
@@ -462,11 +464,11 @@ bool install() {
     if (s3 == MH_OK) MH_EnableHook(targets[2]);
 
     logv("Deadlock Frame Warp %s: winmm=%p hooks fillout=%d snf=%d dispatch=%d getrawinputbuffer=%d "
-         "origs=%p/%p/%p sens=%.3f myaw=%.3f mpitch=%.3f",
+         "origs=%p/%p/%p sens=%.3f myaw=%.3f mpitch=%.3f strength=%.3f",
          kVersion, g_winmm, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
          static_cast<int>(s_buf), reinterpret_cast<void*>(g_orig_fillout),
          reinterpret_cast<void*>(g_orig_start_new_frame), reinterpret_cast<void*>(g_orig_dispatch),
-         g_sensitivity, g_mYaw, g_mPitch);
+         g_sensitivity, g_mYaw, g_mPitch, g_strength);
     return s1 == MH_OK && s2 == MH_OK && s3 == MH_OK;
 }
 
