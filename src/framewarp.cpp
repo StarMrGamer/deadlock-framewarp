@@ -200,9 +200,15 @@ volatile long g_snf_count = 0;
 
 uint64_t __fastcall hk_start_new_frame(void* self) {
     uint64_t ret = g_orig_start_new_frame ? g_orig_start_new_frame(self) : 0;
-    start_collecting_for_frame(ret);
+    // StartNewFrame runs at the upscaler pass near the end of the frame. Reset the
+    // slot for the NEXT frame here, so that frame's late-latched delta covers a full
+    // frame of mouse input (from this frame's render end through the next present)
+    // instead of only the tiny tail between upscaler evaluate and present.
+    if (ret == 1) start_collecting_for_frame(1);
+    start_collecting_for_frame(ret + 1);
     long n = InterlockedIncrement(&g_snf_count);
-    if (n <= 2) logv("StartNewFrame -> frame %llu", static_cast<unsigned long long>(ret));
+    if (n <= 2) logv("StartNewFrame -> frame %llu (prepared %llu)", static_cast<unsigned long long>(ret),
+                     static_cast<unsigned long long>(ret + 1));
     return ret;
 }
 
