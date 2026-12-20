@@ -38,7 +38,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.2.2";
+constexpr const char* kVersion = "0.3.0";
 
 constexpr uint32_t kRvaFilloutReprojectionData = 0x083d40;
 constexpr uint32_t kRvaStartNewFrame = 0x0836d0;
@@ -54,18 +54,22 @@ uint8_t* g_winmm = nullptr;
 char g_logPath[MAX_PATH] = {};
 char g_pluginDir[MAX_PATH] = {};
 bool g_configLoaded = false;
+bool g_sensitivityOverride = false;
 float g_sensitivity = 0.4f;
+float g_ySensitivityScale = 1.0f;
 float g_mYaw = 0.022f;
 float g_mPitch = 0.022f;
 float g_strength = 1.0f;
 
-float readEnvFloat(const char* name, float def) {
+bool readEnvFloatOpt(const char* name, float* out) {
     char buf[64] = {};
     DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
-    if (n == 0 || n >= sizeof(buf)) return def;
+    if (n == 0 || n >= sizeof(buf) || !out) return false;
     char* end = nullptr;
     float v = std::strtof(buf, &end);
-    return end != buf ? v : def;
+    if (end == buf) return false;
+    *out = v;
+    return true;
 }
 
 void initPaths() {
@@ -126,7 +130,8 @@ void loadConfigFile() {
         char* key = trim(p);
         char* val = trim(eq + 1);
         float v = std::strtof(val, nullptr);
-        if (ieq(key, "Sensitivity")) g_sensitivity = v;
+        if (ieq(key, "Sensitivity")) { g_sensitivity = v; g_sensitivityOverride = true; }
+        else if (ieq(key, "YSensitivityScale")) g_ySensitivityScale = v;
         else if (ieq(key, "MYaw")) g_mYaw = v;
         else if (ieq(key, "MPitch")) g_mPitch = v;
         else if (ieq(key, "Strength")) g_strength = v;
@@ -216,6 +221,145 @@ HMODULE find_optiscaler_module(char* pathOut, size_t pathOutSize) {
         CloseHandle(snap);
     }
     return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detect the current Deadlock sensitivity from Steam userdata settings
+// ---------------------------------------------------------------------------
+bool to_win_path(const char* in, char* out, size_t outSize) {
+    if (!in || !*in || !out || outSize < 4) return false;
+    size_t j = 0;
+    auto put = [&](char c) { if (j + 1 < outSize) out[j++] = c; };
+    if (in[0] == '/') {
+        put('Z'); put(':');
+        for (const char* p = in; *p && j + 1 < outSize; ++p) put(*p == '/' ? '\\' : *p);
+    } else {
+        for (const char* p = in; *p && j + 1 < outSize; ++p) put(*p == '/' ? '\\' : *p);
+    }
+    out[j] = 0;
+    return j > 0;
+}
+
+void add_userdata_candidate(const char* root, char* dirs[], int* count, int maxCount) {
+    if (!root || !*root || !dirs || !count || *count >= maxCount) return;
+    char winRoot[MAX_PATH] = {};
+    if (!to_win_path(root, winRoot, sizeof(winRoot))) return;
+    size_t len = std::strlen(winRoot);
+    while (len > 0 && (winRoot[len - 1] == '\\' || winRoot[len - 1] == '/')) winRoot[--len] = 0;
+    char path[MAX_PATH] = {};
+    std::snprintf(path, sizeof(path), "%s\\userdata", winRoot);
+    for (int i = 0; i < *count; ++i)
+        if (ieq(dirs[i], path)) return;
+    dirs[*count] = _strdup(path);
+    ++*count;
+}
+
+void parse_sensitivity_file(const char* path, float* sens, float* yScale) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        char* p = trim(line);
+        if (!*p || *p == '#' || *p == ';') continue;
+        char* eq = std::strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char* key = trim(p);
+        char* val = trim(eq + 1);
+        if (*val == '"') ++val;
+        if (ieq(key, "mouse_sensitivity")) {
+            char* end = nullptr;
+            float v = std::strtof(val, &end);
+            if (end != val && v >= 0.0f && v < 100.0f) *sens = v;
+        } else if (ieq(key, "mouse_sensitivity_y_scale")) {
+            char* end = nullptr;
+            float v = std::strtof(val, &end);
+            if (end != val && v > 0.0f && v < 100.0f) *yScale = v;
+        }
+    }
+    std::fclose(f);
+}
+
+bool find_deadlock_sensitivity(float* outSens, float* outYScale, char* outPath, size_t outPathSize) {
+    if (!outSens || !outYScale) return false;
+    char* dirs[10] = {};
+    int dirCount = 0;
+
+    char env[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("STEAM_COMPAT_CLIENT_INSTALL_PATH", env, sizeof(env)) > 0)
+        add_userdata_candidate(env, dirs, &dirCount, 10);
+    if (GetEnvironmentVariableA("SteamPath", env, sizeof(env)) > 0)
+        add_userdata_candidate(env, dirs, &dirCount, 10);
+    if (GetEnvironmentVariableA("STEAM_PATH", env, sizeof(env)) > 0)
+        add_userdata_candidate(env, dirs, &dirCount, 10);
+    if (GetEnvironmentVariableA("HOME", env, sizeof(env)) > 0) {
+        char p[MAX_PATH] = {};
+        std::snprintf(p, sizeof(p), "%s/.local/share/Steam", env);
+        add_userdata_candidate(p, dirs, &dirCount, 10);
+    }
+    if (GetEnvironmentVariableA("ProgramFiles(x86)", env, sizeof(env)) > 0) {
+        char p[MAX_PATH] = {};
+        std::snprintf(p, sizeof(p), "%s\\Steam", env);
+        add_userdata_candidate(p, dirs, &dirCount, 10);
+    }
+    if (GetEnvironmentVariableA("ProgramFiles", env, sizeof(env)) > 0) {
+        char p[MAX_PATH] = {};
+        std::snprintf(p, sizeof(p), "%s\\Steam", env);
+        add_userdata_candidate(p, dirs, &dirCount, 10);
+    }
+    HKEY key = nullptr;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        char steamPath[MAX_PATH] = {};
+        DWORD size = sizeof(steamPath) - 1;
+        if (RegQueryValueExA(key, "SteamPath", nullptr, nullptr, reinterpret_cast<BYTE*>(steamPath), &size) == ERROR_SUCCESS)
+            add_userdata_candidate(steamPath, dirs, &dirCount, 10);
+        RegCloseKey(key);
+    }
+
+    ULARGE_INTEGER bestTime{};
+    bool found = false;
+    float bestSens = 0.4f, bestY = 1.0f;
+    char bestPath[MAX_PATH] = {};
+
+    for (int i = 0; i < dirCount; ++i) {
+        char pattern[MAX_PATH] = {};
+        std::snprintf(pattern, sizeof(pattern), "%s\\*", dirs[i]);
+        WIN32_FIND_DATAA fd{};
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || std::strcmp(fd.cFileName, ".") == 0 ||
+                std::strcmp(fd.cFileName, "..") == 0)
+                continue;
+            char file[MAX_PATH] = {};
+            std::snprintf(file, sizeof(file), "%s\\%s\\1422450\\remote\\cfg\\citadel_hero_settings.lst", dirs[i],
+                          fd.cFileName);
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (!GetFileAttributesExA(file, GetFileExInfoStandard, &fad)) continue;
+            float sens = 0.4f, yscale = 1.0f;
+            parse_sensitivity_file(file, &sens, &yscale);
+            ULARGE_INTEGER t{};
+            t.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            t.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+            if (!found || t.QuadPart > bestTime.QuadPart) {
+                found = true;
+                bestTime = t;
+                bestSens = sens;
+                bestY = yscale;
+                std::strncpy(bestPath, file, sizeof(bestPath) - 1);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    for (int i = 0; i < dirCount; ++i) std::free(dirs[i]);
+    if (!found) return false;
+    *outSens = bestSens;
+    *outYScale = bestY;
+    if (outPath && outPathSize) {
+        std::strncpy(outPath, bestPath, outPathSize - 1);
+        outPath[outPathSize - 1] = 0;
+    }
+    return true;
 }
 
 void logv(const char* fmt, ...) {
@@ -369,7 +513,7 @@ bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, 
         if (pa > 1e-6f) {
             const float degToRad = 3.14159265358979323846f / 180.0f;
             const float kYaw = (g_mYaw * g_sensitivity * degToRad) / pa;
-            const float kPitch = (g_mPitch * g_sensitivity * degToRad) / pa;
+            const float kPitch = (g_mPitch * g_sensitivity * g_ySensitivityScale * degToRad) / pa;
             float* cal = reinterpret_cast<float*>(p + 0x80);
             cal[0] = kYaw * g_strength;
             cal[1] = 0.0f;
@@ -380,7 +524,8 @@ bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, 
 
             long n = InterlockedIncrement(&g_dispatch_count);
             if (n <= 2)
-                logv("Dispatch calibration: pixelAngle=%.6f yawPerPixel=%.6f pitchPerPixel=%.6f", pa, kYaw, kPitch);
+                logv("Dispatch calibration: pixelAngle=%.6f yawPerPixel=%.6f pitchPerPixel=%.6f (sens %.4f, yScale %.3f, strength %.3f)",
+                     pa, kYaw, kPitch, g_sensitivity, g_ySensitivityScale, g_strength);
         }
     }
     if (!g_orig_dispatch) return false;
@@ -554,10 +699,25 @@ void ensure_raw_input_fix() {
 bool install() {
     initPaths();
     loadConfigFile();
-    g_sensitivity = readEnvFloat("FRAMEWARP_SENSITIVITY", g_sensitivity);
-    g_mYaw = readEnvFloat("FRAMEWARP_MYAW", g_mYaw);
-    g_mPitch = readEnvFloat("FRAMEWARP_MPITCH", g_mPitch);
-    g_strength = readEnvFloat("FRAMEWARP_STRENGTH", g_strength);
+    float v = 0.0f;
+    if (readEnvFloatOpt("FRAMEWARP_SENSITIVITY", &v)) { g_sensitivity = v; g_sensitivityOverride = true; }
+    if (readEnvFloatOpt("FRAMEWARP_YSENSITIVITYSCALE", &v)) g_ySensitivityScale = v;
+    if (readEnvFloatOpt("FRAMEWARP_MYAW", &v)) g_mYaw = v;
+    if (readEnvFloatOpt("FRAMEWARP_MPITCH", &v)) g_mPitch = v;
+    if (readEnvFloatOpt("FRAMEWARP_STRENGTH", &v)) g_strength = v;
+
+    if (!g_sensitivityOverride) {
+        float s = 1.0f, ys = 1.0f;
+        char settingsPath[MAX_PATH] = {};
+        if (find_deadlock_sensitivity(&s, &ys, settingsPath, sizeof(settingsPath))) {
+            g_sensitivity = s;
+            g_ySensitivityScale = (ys > 0.0f ? ys : 1.0f);
+            logv("auto sensitivity: %.4f (yScale %.3f) from %s", g_sensitivity, g_ySensitivityScale, settingsPath);
+        } else {
+            logv("auto sensitivity: Deadlock settings not found; using default %.4f (set framewarp.ini / FRAMEWARP_SENSITIVITY)",
+                 g_sensitivity);
+        }
+    }
 
     char modulePath[MAX_PATH] = {};
     HMODULE mod = find_optiscaler_module(modulePath, sizeof(modulePath));

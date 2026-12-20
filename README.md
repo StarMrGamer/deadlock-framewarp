@@ -34,7 +34,8 @@ This is a **rotation-only mouse warp**:
 
 - Uses OptiScaler's `Reprojection_Vk` late-latched reprojection compute shaders.
 - Uses the game's DLSS/FSR2 upscaler inputs (`Depth`, `MotionVectors`, `HudlessColor` via OptiScaler's HUDfix).
-- Corrects for Deadlock's `sensitivity` and `m_yaw` / `m_pitch` settings.
+- Auto-detects your Deadlock `mouse_sensitivity` (and `mouse_sensitivity_y_scale`) from Steam's `citadel_hero_settings.lst`; override with `framewarp.ini` or env vars if needed.
+- Corrects for Deadlock's `m_yaw` / `m_pitch` defaults.
 - Works around OptiScaler's Vulkan `RawInputHook` breaking SDL3's `GetRawInputBuffer` path: the game keeps its own raw input registration, and the plugin feeds `InputCollection` from `GetRawInputBuffer` instead.
 - Does not implement depth/parallax camera translation, third-person orbit translation, or a full Reflex 2 camera integration.
 - UI/HUD stability relies on OptiScaler's HUDfix path (`HUDFix*` options below).
@@ -112,10 +113,12 @@ This is a **rotation-only mouse warp**:
 5. On the first frames, check `framewarp.log` next to `framewarp.asi` (or `FRAMEWARP_LOG`). A working setup logs:
 
    ```text
-   Deadlock Frame Warp 0.2.2: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
-   StartNewFrame -> frame 1
+   auto sensitivity: 0.4000 (yScale 1.000) from ...\1422450\remote\cfg\citadel_hero_settings.lst
+   Deadlock Frame Warp 0.3.0: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
+   StartNewFrame -> frame 1 (prepared 1)
    FilloutReprojectionData #1 ...
-   Dispatch calibration: pixelAngle=0.002285 yawPerPixel=0.067212 pitchPerPixel=0.067212
+   raw input fix: ... restored=1
+   Dispatch calibration: pixelAngle=... yawPerPixel=... pitchPerPixel=...
    ```
 
    OptiScaler's log should contain `Reprojection_Vk::CreateSwapchain ... can reproject: true`.
@@ -131,20 +134,19 @@ Keep `[FrameGen] Enabled=false` while the plugin is missing: OptiScaler's Vulkan
 
 The plugin matches Deadlock's default mouse settings:
 
-| Setting | Default | Env override |
+| Setting | Default | Override |
 |---|---|---|
-| `sensitivity` | `0.4` | `FRAMEWARP_SENSITIVITY` |
-| `m_yaw` | `0.022` deg/count | `FRAMEWARP_MYAW` |
-| `m_pitch` | `0.022` deg/count | `FRAMEWARP_MPITCH` |
-| warp strength | `1.0` (0 = off, 0.5 = half rotation) | `FRAMEWARP_STRENGTH` |
+| `sensitivity` | **Auto** from Deadlock's `citadel_hero_settings.lst` (fallback `0.4`) | `framewarp.ini` `Sensitivity=` / `FRAMEWARP_SENSITIVITY` |
+| `y sensitivity scale` | **Auto** from same file (fallback `1.0`) | `framewarp.ini` `YSensitivityScale=` / `FRAMEWARP_YSENSITIVITYSCALE` |
+| `m_yaw` | `0.022` deg/count | `framewarp.ini` `MYaw=` / `FRAMEWARP_MYAW` |
+| `m_pitch` | `0.022` deg/count | `framewarp.ini` `MPitch=` / `FRAMEWARP_MPITCH` |
+| warp strength | `1.0` (0 = off, 0.5 = half rotation) | `framewarp.ini` `Strength=` / `FRAMEWARP_STRENGTH` |
 | log path | `framewarp.log` beside plugin | `FRAMEWARP_LOG` |
+| OptiScaler module | Auto-detected by build signature | `FRAMEWARP_MODULE` |
 
-If you change your in-game sensitivity, do one of these:
+Sensitivity is read automatically from Steam userdata (`userdata/<id>/1422450/remote/cfg/citadel_hero_settings.lst`), searching Proton's Steam install and standard Windows Steam paths. You normally don't need to touch it; if the log says “Deadlock settings not found”, override it with [`config/framewarp.ini`](config/framewarp.ini) next to `framewarp.asi` or the env vars. Environment variables override `framewarp.ini`.
 
-- copy [`config/framewarp.ini`](config/framewarp.ini) next to `framewarp.asi` and edit `Sensitivity` / `MYaw` / `MPitch` / `Strength`; or
-- set `FRAMEWARP_SENSITIVITY`, `FRAMEWARP_MYAW`, `FRAMEWARP_MPITCH`, or `FRAMEWARP_STRENGTH` in the game's environment (for example Steam launch options or your launcher script).
-
-Environment variables override `framewarp.ini`. `Strength=0.5` halves the warp rotation; `Strength=0` keeps all other fixes (including raw input) but disables the warp rotation itself.
+`Strength=0.5` halves the warp rotation; `Strength=0` keeps all other fixes (including raw input) but disables the warp rotation itself.
 
 Reprojection-related OptiScaler options you can experiment with:
 

@@ -29,7 +29,7 @@ If `framewarp.log` says `no matching OptiScaler build found`, the plugin refused
 1. **Linux/Proton:** RDNA2 (RX 6000 / Steam Deck), RDNA3, RDNA4, Intel Arc, different Proton versions, gamescope vs desktop, 1280×720 / 1440p / 4K.
 2. **Windows + Vulkan:** Windows 10/11, AMD/NVIDIA/Intel, `-vulkan`, different OptiScaler proxy names (`winmm.dll`, `dxgi.dll`, etc.). Confirm mouse movement works and the warp responds.
 3. **NVIDIA + Vulkan:** please use `VulkanUpscaler=ffx` + `FGInput=upscaler` + `FGOutput=Reprojection`. Native DLSS bypassing OptiScaler's FFX path may not feed Reprojection.
-4. **Sensitivity / calibration:** A/B test `Strength=0` vs `Strength=1` in `framewarp.ini` (or `FRAMEWARP_STRENGTH`). `Strength=0` keeps your normal mouse input and disables only the warp rotation. If `Strength=1` feels too fast/overshoots or too weak, report your in-game sensitivity and the values you used.
+4. **Sensitivity / calibration:** check the `auto sensitivity` line in `framewarp.log`. A/B test `Strength=0` vs `Strength=1` via `framewarp.ini` or `FRAMEWARP_STRENGTH`. `Strength=0` keeps your normal mouse input and disables only the warp rotation. If `Strength=1` feels too fast/overshoots or too weak, report your in-game sensitivity and the values you used.
 5. **Stability:** alt-tab / focus loss and regain, clicking the window, resolution changes, 10+ minutes of play, map transitions, screenshot/recording software.
 6. **HUD/UI:** whether the HUD moves with the warp or stays static (OptiScaler HUDfix is used).
 7. **Performance:** compare frame time/FPS with `Strength=0` vs `Strength=1` if you can.
@@ -49,6 +49,7 @@ Open a **Tester report / bug report** issue using the GitHub issue template and 
 - Relevant lines from `OptiScaler.log` (next to `deadlock.exe` / `game/bin/win64`)
 - Whether the game's camera/mouse itself works, whether the warp effect is visible, and whether it feels too fast / too slow / jittery
 - `framewarp.ini` / env values if you changed them
+- Whether `auto sensitivity` found the right value (compare against in-game sensitivity)
 
 Do **not** upload game DLLs or other copyrighted binaries — just version strings, hashes, and logs.
 
@@ -66,7 +67,8 @@ If `FRAMEWARP_LOG` is set, `framewarp.log` is written there instead. The plugin'
 Expected startup lines:
 
 ```text
-Deadlock Frame Warp 0.2.2: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
+auto sensitivity: 0.4000 (yScale 1.000) from ...\1422450\remote\cfg\citadel_hero_settings.lst
+Deadlock Frame Warp 0.3.0: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
 StartNewFrame -> frame 1 (prepared 1)
 FilloutReprojectionData #1 ... 2560x1440 vfov=...
 raw input fix: ... restored=1

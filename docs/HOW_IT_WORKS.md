@@ -34,7 +34,9 @@ OptiScaler v10 already contains a Vulkan reprojection module (`Reprojection_Vk` 
 
 Target module: OptiScaler build `v10.0.0-dev (a1e0e193) (20261127_133104)`. The plugin auto-detects the loaded proxy module by matching 16-byte signatures at the four hook RVAs (`winmm.dll`, `dxgi.dll`, `d3d12.dll`, `d3d11.dll`, `d3d9.dll`, `version.dll`, `wininet.dll`, `dinput8.dll`, then any loaded module via Toolhelp32; override with `FRAMEWARP_MODULE`). If no module matches, it logs an error and returns without hooking anything.
 
-Other-user settings live in `framewarp.ini` next to the plugin (`Sensitivity`, `MYaw`, `MPitch`, `Strength`), overridden by `FRAMEWARP_SENSITIVITY`, `FRAMEWARP_MYAW`, `FRAMEWARP_MPITCH`, `FRAMEWARP_STRENGTH`.
+Other-user settings live in `framewarp.ini` next to the plugin (`Sensitivity`, `YSensitivityScale`, `MYaw`, `MPitch`, `Strength`), overridden by `FRAMEWARP_SENSITIVITY`, `FRAMEWARP_YSENSITIVITYSCALE`, `FRAMEWARP_MYAW`, `FRAMEWARP_MPITCH`, `FRAMEWARP_STRENGTH`.
+
+By default (no override), the plugin reads Deadlock's `mouse_sensitivity` and `mouse_sensitivity_y_scale` from Steam userdata `userdata/<id>/1422450/remote/cfg/citadel_hero_settings.lst`. It searches Steam roots from `STEAM_COMPAT_CLIENT_INSTALL_PATH`, `SteamPath`, `HOME/.local/share/Steam`, `ProgramFiles(x86)\Steam`, `ProgramFiles\Steam`, and `HKCU\Software\Valve\Steam\SteamPath`; if multiple userdata folders exist it picks the newest settings file. If nothing is found it falls back to `0.4` / `1.0` and logs that.
 
 | Hook | RVA | Purpose |
 |---|---|---|

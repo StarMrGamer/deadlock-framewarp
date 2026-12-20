@@ -21,7 +21,7 @@ Keep the offline/sandbox warning prominent.
 
 Hey all — I’ve been working on a **late-latched mouse Frame Warp for Deadlock on Vulkan/AMD**. It’s open source, and I’m looking for testers (especially on other GPUs/platforms).
 
-**Repo / release:** https://github.com/StarMrGamer/deadlock-framewarp (v0.2.2)
+**Repo / release:** https://github.com/StarMrGamer/deadlock-framewarp (v0.3.0)
 
 ## What it actually is
 
@@ -55,6 +55,7 @@ The ASI plugin fixes all four at runtime, with Deadlock-specific offsets for the
 ## Requirements / install
 
 - Deadlock running with **`-vulkan`** (DX11/DX12 renderer is not supported)
+- The plugin auto-detects your in-game `mouse_sensitivity` from Steam userdata; no manual sensitivity config needed unless detection fails
 - OptiScaler configured as in `config/OptiScaler.framewarp.ini` (`LoadAsiPlugins=true`, `VulkanUpscaler=ffx`, `FGInput=upscaler`, `FGOutput=Reprojection`, HUDfix options, `Source=mouse`, `ThirdPersonDetection=false`)
 - Copy `framewarp.asi` from the release into `.../game/bin/win64/OptiScaler/plugins/`
 - Optional `framewarp.ini` next to it if your in-game sensitivity isn’t 0.4 (`Sensitivity`, `MYaw`, `MPitch`, `Strength`)
