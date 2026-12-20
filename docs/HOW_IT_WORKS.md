@@ -8,7 +8,12 @@ OptiScaler v10 already contains a Vulkan reprojection module (`Reprojection_Vk` 
 
 1. **No camera basis.** `Reproject::FilloutStruct` reads `FilloutData::cameraRight/Up/Forward` and calls `XMMatrixRotationAxis`. With no game-camera feed these vectors are zero and DirectXMath asserts (`!XMVector3Equal(Axis, XMVectorZero())`). The plugin writes an orthonormal Z-up frame in `IFGFeature::FilloutReprojectionData` (right `+Y`, up `+Z`, forward `+X`) before `FilloutStruct` runs. For rotation-only mouse warping, only orthonormality matters, not the world orientation.
 2. **Mouse delta never resets per frame.** `InputCollection::addNewDelta` adds the mouse delta to all 8 `simToPresentDeltas` slots and to the `cumulativeX/Y` counters, and writes the cumulative total to the GPU-visible live sinks used for late latching. `InputCollection::startCollectingForFrame(frameId)` zeroes the slot for the frame and records `simStartCumulative[frameId & 7]`. In this OptiScaler build, that function is only called from `ReflexHooks::processGameMarker` (the D3D marker path); `hkNvAPI_Vulkan_SetLatencyMarker` does not call it. Result: the delta grows forever. The plugin hooks `IFGFeature::StartNewFrame`, which increments `_frameCount` and returns it, and prepares the **next** frame's slot (`startCollectingForFrame(frameCount + 1)`). Resetting the next frame's baseline here makes that frame's late-latch delta cover a full frame of mouse input (from this frame's render end to the next present) instead of only the tail between upscaler evaluate and present.
-3. **Wrong mouse calibration.** `Reproject::FilloutStruct` normally learns `Calibration = {yawFromX, yawFromY, pitchFromX, pitchFromY}` by comparing mouse movement with the game camera rotation. Without a game camera feed, the synthetic basis stays fixed, so it either remains at the default `1.0` (one pixel-angle per mouse count) or gets zeroed after enough samples. Deadlock's actual per-count rotation is:
+3. **RawInputHook breaks Deadlock's mouse input.** Deadlock uses SDL3, whose raw input thread drains mouse events with `GetRawInputBuffer()`. OptiScaler's `RawInputHook` hijacks the mouse `RegisterRawInputDevices` registration to its own hidden window and forwards events only as fake `WM_INPUT` handles read through `GetRawInputData()`. SDL3 never calls `GetRawInputData` for those, so the game receives no mouse input at all (while OptiScaler's `InputCollection` still gets events and the warp keeps working). The plugin:
+   - redirects OptiScaler's `hkRegisterRawInputDevices` entry to a pass-through that calls the Detours trampoline;
+   - restores the game's mouse registration on the game window (window/flags read from the `RawInputHook` instance);
+   - hooks `user32!GetRawInputBuffer` and feeds each relative mouse delta into `InputCollection` (updating both the delta slots and the GPU-visible live sinks) while forwarding the buffer unchanged to SDL3.
+
+4. **Wrong mouse calibration.** `Reproject::FilloutStruct` normally learns `Calibration = {yawFromX, yawFromY, pitchFromX, pitchFromY}` by comparing mouse movement with the game camera rotation. Without a game camera feed, the synthetic basis stays fixed, so it either remains at the default `1.0` (one pixel-angle per mouse count) or gets zeroed after enough samples. Deadlock's actual per-count rotation is:
 
    ```
    yaw/pitch per count = m_yaw / m_pitch * sensitivity   (degrees)
@@ -33,7 +38,16 @@ Target module: OptiScaler loaded as `winmm.dll`, build `v10.0.0-dev (a1e0e193) (
 |---|---|---|
 | `IFGFeature::FilloutReprojectionData` | `0x083d40` | After the original call, fill `FilloutData` camera basis / fallback VFOV, aspect, near, far. |
 | `IFGFeature::StartNewFrame` | `0x0836d0` | Original increments `_frameCount` at `this+0x1f8`, returns it; call `InputCollection::startCollectingForFrame(ret)`. |
-| `Reproject_Vk::Dispatch` | `0x175c80` | Before the original call, write `Calibration` at `params+0x80` using `PixelAngle` at `params+0x90`. |
+| `Reproject_Vk::Dispatch` | `0x175c80` | Before the original call, write `Calibration` at `params+0x80` using `PixelAngle` at `params+0x90`; on first call restore game raw input. |
+
+Raw input related RVAs / globals in the same OptiScaler build:
+
+| Item | RVA | Notes |
+|---|---|---|
+| `RawInputHook::hkRegisterRawInputDevices` | `0x11a270` | Entry patched with an absolute jmp to the pass-through. |
+| `RawInputHook` singleton pointer | `0x1b06df0` | Points to the `RawInputHook` object; `+0x98` game window, `+0xa0` registered flag, `+0xa4` flags. |
+| `RawInputHook::o_RegisterRawInputDevices` | `0x1b0cfc0` | After `RawInputHook::start()` this holds Detours' trampoline to the real `RegisterRawInputDevices`; used both to restore the game registration and by the pass-through. |
+| `GetRawInputBuffer` | `user32.dll` export | MinHook'd; parses `RAWINPUT` array (aligned 8-byte blocks, `header.dwSize`) and sums relative mouse deltas. |
 
 InputCollection helper RVAs used from the plugin:
 

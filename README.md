@@ -23,6 +23,7 @@ This is a **rotation-only mouse warp**:
 - Uses OptiScaler's `Reprojection_Vk` late-latched reprojection compute shaders.
 - Uses the game's DLSS/FSR2 upscaler inputs (`Depth`, `MotionVectors`, `HudlessColor` via OptiScaler's HUDfix).
 - Corrects for Deadlock's `sensitivity` and `m_yaw` / `m_pitch` settings.
+- Works around OptiScaler's Vulkan `RawInputHook` breaking SDL3's `GetRawInputBuffer` path: the game keeps its own raw input registration, and the plugin feeds `InputCollection` from `GetRawInputBuffer` instead.
 - Does not implement depth/parallax camera translation, third-person orbit translation, or a full Reflex 2 camera integration.
 - UI/HUD stability relies on OptiScaler's HUDfix path (`HUDFix*` options below).
 
@@ -159,7 +160,7 @@ See [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) for the reverse-engineering d
 
 1. OptiScaler's `Reprojection_Vk` already implements a late-latched reprojection pass around Vulkan present, driven by mouse deltas from `RawInputHook` / `InputCollection`.
 2. On Vulkan, its upscaler-input path was missing a camera basis, never reset the mouse delta slots, and left mouse calibration at 1 pixel-angle per count.
-3. `framewarp.asi` hooks three internal OptiScaler functions to supply an orthonormal camera basis, reset `InputCollection` per frame, and write Deadlock's mouse calibration into `ReprojectionParams`.
+3. `framewarp.asi` hooks four internal OptiScaler functions to supply an orthonormal camera basis, prepare the next frame's mouse-delta baseline, write Deadlock's mouse calibration into `ReprojectionParams`, and keep the game's SDL3 raw input working (feeding `InputCollection` from `GetRawInputBuffer`).
 
 ## Repository layout
 

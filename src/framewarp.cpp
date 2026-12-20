@@ -44,6 +44,9 @@ constexpr uint32_t kRvaDispatch = 0x175c80;
 constexpr uint32_t kRvaInputCollectionGetInstance = 0x07a990;
 constexpr uint32_t kRvaMutexLock = 0x4ab920;
 constexpr uint32_t kRvaMutexUnlock = 0x4ab930;
+constexpr uint32_t kRvaHkRegisterRawInputDevices = 0x11a270;
+constexpr uint32_t kRvaRawInputHookInstance = 0x1b06df0;
+constexpr uint32_t kRvaRegisterRawInputDevicesTrampoline = 0x1b0cfc0;
 
 uint8_t* g_winmm = nullptr;
 char g_logPath[MAX_PATH] = {};
@@ -215,12 +218,15 @@ uint64_t __fastcall hk_start_new_frame(void* self) {
 // ---------------------------------------------------------------------------
 // 3. Mouse sensitivity calibration
 // ---------------------------------------------------------------------------
+void ensure_raw_input_fix();
+
 using PFN_dispatch = bool(__fastcall*)(void*, void*, void*, void*, void*, void*, void*, void*);
 PFN_dispatch g_orig_dispatch = nullptr;
 volatile long g_dispatch_count = 0;
 
 bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, void* extent, void* hudless,
                             void* depth, void* velocity) {
+    ensure_raw_input_fix();
     uint8_t* p = reinterpret_cast<uint8_t*>(params);
     if (p) {
         // ReprojectionParams (OptiScaler v10):
@@ -250,6 +256,167 @@ bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, 
 }
 
 // ---------------------------------------------------------------------------
+// 4. Keep the game's raw input working (SDL3 uses GetRawInputBuffer)
+// ---------------------------------------------------------------------------
+// OptiScaler's RawInputHook steals the game's mouse registration and forwards
+// events by posting fake WM_INPUT messages for GetRawInputData. Deadlock uses
+// SDL3, whose raw input thread drains events with GetRawInputBuffer( ), which
+// RawInputHook never hooks/writes to -> the game's mouse movement stops.
+//
+// We restore the game's raw input registration and make future registrations
+// pass straight through, then feed OptiScaler's InputCollection from
+// GetRawInputBuffer so the reprojection keeps working.
+
+using PFN_register_raw_input = BOOL(WINAPI*)(PCRAWINPUTDEVICE, UINT, UINT);
+using PFN_get_raw_input_buffer = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+
+PFN_get_raw_input_buffer g_orig_get_raw_input_buffer = nullptr;
+volatile long g_raw_buffer_calls = 0;
+bool g_raw_input_fix_done = false;
+
+void input_collection_add_delta(int dx, int dy) {
+    if ((!dx && !dy) || !g_winmm) return;
+    auto getInst = reinterpret_cast<void*(*)()>(g_winmm + kRvaInputCollectionGetInstance);
+    auto lock = reinterpret_cast<void(*)(void*)>(g_winmm + kRvaMutexLock);
+    auto unlock = reinterpret_cast<void(*)(void*)>(g_winmm + kRvaMutexUnlock);
+    uint8_t* inst = reinterpret_cast<uint8_t*>(getInst());
+    if (!inst) return;
+
+    lock(inst);
+    for (int i = 0; i < 8; ++i) {
+        int32_t* de = reinterpret_cast<int32_t*>(inst + 0x10 + 0x10 * i);
+        de[0] += dx;
+        de[1] += dy;
+    }
+    uint32_t* cx = reinterpret_cast<uint32_t*>(inst + 0x120);
+    uint32_t* cy = reinterpret_cast<uint32_t*>(inst + 0x124);
+    *cx += static_cast<uint32_t>(dx);
+    *cy += static_cast<uint32_t>(dy);
+    const uint64_t packed = static_cast<uint64_t>(*cx) | (static_cast<uint64_t>(*cy) << 32);
+    auto it = *reinterpret_cast<uintptr_t**>(inst + 0x170);
+    auto end = *reinterpret_cast<uintptr_t**>(inst + 0x178);
+    for (; it < end; ++it) {
+        volatile uint64_t* sink = reinterpret_cast<volatile uint64_t*>(*it);
+        if (sink) *sink = packed;
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    unlock(inst);
+
+    lock(inst + 8);
+    int32_t* ip = reinterpret_cast<int32_t*>(inst + 0x90);
+    ip[0] += dx;
+    ip[1] += dy;
+    unlock(inst + 8);
+}
+
+UINT WINAPI hk_get_raw_input_buffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
+    UINT ret = g_orig_get_raw_input_buffer ? g_orig_get_raw_input_buffer(pData, pcbSize, cbSizeHeader) : 0;
+    long n = InterlockedIncrement(&g_raw_buffer_calls);
+    if (n <= 2) logv("GetRawInputBuffer #%ld pData=%p pcbSize=%u ret=%u", n, pData, pcbSize ? *pcbSize : 0, ret);
+
+    if (pData && ret > 0 && ret < 0x10000) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(pData);
+        long long sumX = 0, sumY = 0;
+        for (UINT i = 0; i < ret; ++i) {
+            const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(ptr);
+            const uint32_t size = raw->header.dwSize;
+            if (size < sizeof(RAWINPUTHEADER)) break;
+            if (raw->header.dwType == RIM_TYPEMOUSE) {
+                const RAWMOUSE& m = raw->data.mouse;
+                if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                    sumX += m.lLastX;
+                    sumY += m.lLastY;
+                }
+            }
+            const size_t advance = (static_cast<size_t>(size) + 7) & ~static_cast<size_t>(7);
+            ptr += advance;
+        }
+        if (sumX || sumY) input_collection_add_delta(static_cast<int>(sumX), static_cast<int>(sumY));
+    }
+    return ret;
+}
+
+BOOL WINAPI my_register_raw_input_passthrough(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
+    if (!g_winmm) return FALSE;
+    auto real = *reinterpret_cast<PFN_register_raw_input*>(g_winmm + kRvaRegisterRawInputDevicesTrampoline);
+    if (!real) return FALSE;
+    static volatile long n = 0;
+    if (InterlockedIncrement(&n) <= 2) {
+        logv("RegisterRawInputDevices passthrough count=%u flags=0x%x hwnd=%p", count,
+             count ? devices[0].dwFlags : 0, count ? reinterpret_cast<void*>(devices[0].hwndTarget) : nullptr);
+    }
+    return real(devices, count, size);
+}
+
+void patch_jmp_abs(void* target, void* dest) {
+    uint8_t patch[14] = {0xFF, 0x25, 0, 0, 0, 0};
+    uint64_t d = reinterpret_cast<uint64_t>(dest);
+    std::memcpy(patch + 6, &d, 8);
+    DWORD oldProt = 0;
+    if (VirtualProtect(target, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        std::memcpy(target, patch, sizeof(patch));
+        FlushInstructionCache(GetCurrentProcess(), target, sizeof(patch));
+        VirtualProtect(target, sizeof(patch), oldProt, &oldProt);
+    }
+}
+
+struct FindWindowCtx {
+    DWORD pid;
+    HWND hwnd;
+};
+
+BOOL CALLBACK find_game_window_cb(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<FindWindowCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == ctx->pid && GetWindow(hwnd, GW_OWNER) == nullptr && IsWindowVisible(hwnd)) {
+        ctx->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND find_game_window() {
+    const DWORD pid = GetCurrentProcessId();
+    HWND fg = GetForegroundWindow();
+    DWORD fgPid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fgPid);
+    if (fg && fgPid == pid) return fg;
+    FindWindowCtx ctx{pid, nullptr};
+    EnumWindows(find_game_window_cb, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hwnd;
+}
+
+void ensure_raw_input_fix() {
+    if (g_raw_input_fix_done || !g_winmm) return;
+    uint8_t* inst = *reinterpret_cast<uint8_t**>(g_winmm + kRvaRawInputHookInstance);
+    if (!inst) return;  // RawInputHook::start() has not run yet
+    auto trampoline = *reinterpret_cast<PFN_register_raw_input*>(g_winmm + kRvaRegisterRawInputDevicesTrampoline);
+    if (!trampoline) return;
+
+    // Make future game registrations bypass RawInputHook's interception.
+    patch_jmp_abs(g_winmm + kRvaHkRegisterRawInputDevices, reinterpret_cast<void*>(&my_register_raw_input_passthrough));
+
+    HWND gameWindow = *reinterpret_cast<HWND*>(inst + 0x98);
+    const DWORD flags = *reinterpret_cast<DWORD*>(inst + 0xa4);
+    const uint8_t registered = *reinterpret_cast<uint8_t*>(inst + 0xa0);
+    if (!gameWindow) gameWindow = find_game_window();
+
+    BOOL restored = FALSE;
+    if (gameWindow) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = flags;
+        rid.hwndTarget = gameWindow;
+        restored = trampoline(&rid, 1, sizeof(rid));
+    }
+    logv("raw input fix: inst=%p trampoline=%p gameWindow=%p flags=0x%x registered=%u restored=%d",
+         inst, reinterpret_cast<void*>(trampoline), gameWindow, flags, registered, static_cast<int>(restored));
+    g_raw_input_fix_done = true;
+}
+
+// ---------------------------------------------------------------------------
 // Plugin init
 // ---------------------------------------------------------------------------
 bool install() {
@@ -270,6 +437,15 @@ bool install() {
         return false;
     }
 
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    void* get_buffer = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, "GetRawInputBuffer")) : nullptr;
+    MH_STATUS s_buf = MH_ERROR_NOT_INITIALIZED;
+    if (get_buffer) {
+        s_buf = MH_CreateHook(get_buffer, reinterpret_cast<LPVOID>(&hk_get_raw_input_buffer),
+                              reinterpret_cast<LPVOID*>(&g_orig_get_raw_input_buffer));
+        if (s_buf == MH_OK) MH_EnableHook(get_buffer);
+    }
+
     void* targets[3] = {
         g_winmm + kRvaFilloutReprojectionData,
         g_winmm + kRvaStartNewFrame,
@@ -285,11 +461,12 @@ bool install() {
     if (s2 == MH_OK) MH_EnableHook(targets[1]);
     if (s3 == MH_OK) MH_EnableHook(targets[2]);
 
-    logv("Deadlock Frame Warp %s: winmm=%p hooks fillout=%d snf=%d dispatch=%d origs=%p/%p/%p "
-         "sens=%.3f myaw=%.3f mpitch=%.3f",
+    logv("Deadlock Frame Warp %s: winmm=%p hooks fillout=%d snf=%d dispatch=%d getrawinputbuffer=%d "
+         "origs=%p/%p/%p sens=%.3f myaw=%.3f mpitch=%.3f",
          kVersion, g_winmm, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
-         reinterpret_cast<void*>(g_orig_fillout), reinterpret_cast<void*>(g_orig_start_new_frame),
-         reinterpret_cast<void*>(g_orig_dispatch), g_sensitivity, g_mYaw, g_mPitch);
+         static_cast<int>(s_buf), reinterpret_cast<void*>(g_orig_fillout),
+         reinterpret_cast<void*>(g_orig_start_new_frame), reinterpret_cast<void*>(g_orig_dispatch),
+         g_sensitivity, g_mYaw, g_mPitch);
     return s1 == MH_OK && s2 == MH_OK && s3 == MH_OK;
 }
 
