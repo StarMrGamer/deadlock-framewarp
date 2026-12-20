@@ -32,7 +32,9 @@ OptiScaler v10 already contains a Vulkan reprojection module (`Reprojection_Vk` 
 
 ## Hooks and offsets
 
-Target module: OptiScaler loaded as `winmm.dll`, build `v10.0.0-dev (a1e0e193) (20261127_133104)`.
+Target module: OptiScaler build `v10.0.0-dev (a1e0e193) (20261127_133104)`. The plugin auto-detects the loaded proxy module by matching 16-byte signatures at the four hook RVAs (`winmm.dll`, `dxgi.dll`, `d3d12.dll`, `d3d11.dll`, `d3d9.dll`, `version.dll`, `wininet.dll`, `dinput8.dll`, then any loaded module via Toolhelp32; override with `FRAMEWARP_MODULE`). If no module matches, it logs an error and returns without hooking anything.
+
+Other-user settings live in `framewarp.ini` next to the plugin (`Sensitivity`, `MYaw`, `MPitch`, `Strength`), overridden by `FRAMEWARP_SENSITIVITY`, `FRAMEWARP_MYAW`, `FRAMEWARP_MPITCH`, `FRAMEWARP_STRENGTH`.
 
 | Hook | RVA | Purpose |
 |---|---|---|

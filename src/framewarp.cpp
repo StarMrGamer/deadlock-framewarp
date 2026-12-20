@@ -25,6 +25,7 @@
 // See docs/HOW_IT_WORKS.md for the field layouts and offsets.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include "MinHook.h"
 #include "optiscaler_plugin.h"
 
@@ -33,10 +34,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 
 namespace {
 
-constexpr const char* kVersion = "0.2.1";
+constexpr const char* kVersion = "0.2.2";
 
 constexpr uint32_t kRvaFilloutReprojectionData = 0x083d40;
 constexpr uint32_t kRvaStartNewFrame = 0x0836d0;
@@ -50,6 +52,8 @@ constexpr uint32_t kRvaRegisterRawInputDevicesTrampoline = 0x1b0cfc0;
 
 uint8_t* g_winmm = nullptr;
 char g_logPath[MAX_PATH] = {};
+char g_pluginDir[MAX_PATH] = {};
+bool g_configLoaded = false;
 float g_sensitivity = 0.4f;
 float g_mYaw = 0.022f;
 float g_mPitch = 0.022f;
@@ -64,27 +68,154 @@ float readEnvFloat(const char* name, float def) {
     return end != buf ? v : def;
 }
 
-void initLogPath() {
+void initPaths() {
     char path[MAX_PATH] = {};
-    DWORD n = GetEnvironmentVariableA("FRAMEWARP_LOG", path, sizeof(path));
-    if (n > 0 && n < sizeof(path)) {
-        std::strncpy(g_logPath, path, sizeof(g_logPath) - 1);
-        return;
-    }
     HMODULE self = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&initLogPath), &self) &&
+                           reinterpret_cast<LPCSTR>(&initPaths), &self) &&
         self && GetModuleFileNameA(self, path, sizeof(path))) {
         char* slash = std::strrchr(path, '\\');
         if (slash) {
             slash[1] = 0;
-            std::strncat(path, "framewarp.log", sizeof(path) - std::strlen(path) - 1);
-            std::strncpy(g_logPath, path, sizeof(g_logPath) - 1);
-            return;
+            std::strncpy(g_pluginDir, path, sizeof(g_pluginDir) - 1);
         }
     }
-    std::strncpy(g_logPath, "framewarp.log", sizeof(g_logPath) - 1);
+    DWORD n = GetEnvironmentVariableA("FRAMEWARP_LOG", path, sizeof(path));
+    if (n > 0 && n < sizeof(path)) {
+        std::strncpy(g_logPath, path, sizeof(g_logPath) - 1);
+    } else if (g_pluginDir[0]) {
+        std::snprintf(g_logPath, sizeof(g_logPath), "%sframewarp.log", g_pluginDir);
+    } else {
+        std::strncpy(g_logPath, "framewarp.log", sizeof(g_logPath) - 1);
+    }
+}
+
+char* trim(char* s) {
+    while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) ++s;
+    char* e = s + std::strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    *e = 0;
+    return s;
+}
+
+bool ieq(const char* a, const char* b) {
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b))) return false;
+        ++a;
+        ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+
+void loadConfigFile() {
+    if (g_configLoaded) return;
+    g_configLoaded = true;
+    if (!g_pluginDir[0]) return;
+    char path[MAX_PATH] = {};
+    std::snprintf(path, sizeof(path), "%sframewarp.ini", g_pluginDir);
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        char* p = trim(line);
+        if (!*p || *p == '#' || *p == ';' || *p == '[') continue;
+        char* eq = std::strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char* key = trim(p);
+        char* val = trim(eq + 1);
+        float v = std::strtof(val, nullptr);
+        if (ieq(key, "Sensitivity")) g_sensitivity = v;
+        else if (ieq(key, "MYaw")) g_mYaw = v;
+        else if (ieq(key, "MPitch")) g_mPitch = v;
+        else if (ieq(key, "Strength")) g_strength = v;
+    }
+    std::fclose(f);
+}
+
+// Code signatures of the supported OptiScaler build (v10.0.0-dev a1e0e193,
+// 20261127_133104). Auto-detects the proxy DLL name (winmm.dll, dxgi.dll, ...).
+struct Sig {
+    uint32_t rva;
+    uint8_t bytes[16];
+};
+
+constexpr Sig kBuildSigs[] = {
+    {kRvaFilloutReprojectionData,
+     {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x56, 0x57, 0x41, 0x55, 0x41, 0x56}},
+    {kRvaStartNewFrame,
+     {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8d}},
+    {kRvaDispatch,
+     {0x48, 0x89, 0x5c, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}},
+    {kRvaHkRegisterRawInputDevices,
+     {0x40, 0x53, 0x55, 0x41, 0x57, 0x48, 0x83, 0xec, 0x30, 0x8b, 0xea, 0x45, 0x8b, 0xf8, 0x48, 0x8b}},
+};
+
+constexpr uint32_t kMaxSigRva = 0x175c80;
+
+bool readable_range(const void* addr, size_t size) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t end = begin + mbi.RegionSize;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    return a >= begin && a + size <= end;
+}
+
+bool module_matches(uint8_t* base, size_t moduleSize) {
+    if (!base) return false;
+    if (moduleSize && moduleSize < kMaxSigRva + 16) return false;
+    for (const auto& sig : kBuildSigs) {
+        const uint8_t* p = base + sig.rva;
+        if (!moduleSize && !readable_range(p, 16)) return false;
+        if (std::memcmp(p, sig.bytes, 16) != 0) return false;
+    }
+    return true;
+}
+
+HMODULE find_optiscaler_module(char* pathOut, size_t pathOutSize) {
+    pathOut[0] = 0;
+
+    // Optional override: FRAMEWARP_MODULE=dxgi.dll / full path (already loaded).
+    char envName[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("FRAMEWARP_MODULE", envName, sizeof(envName)) > 0) {
+        HMODULE h = GetModuleHandleA(envName);
+        if (h && module_matches(reinterpret_cast<uint8_t*>(h), 0)) return h;
+    }
+
+    // Common OptiScaler proxy names.
+    static const wchar_t* const kNames[] = {L"winmm.dll", L"dxgi.dll", L"d3d12.dll", L"d3d11.dll",
+                                            L"d3d9.dll", L"version.dll", L"wininet.dll", L"dinput8.dll"};
+    for (auto* name : kNames) {
+        HMODULE h = GetModuleHandleW(name);
+        if (h && module_matches(reinterpret_cast<uint8_t*>(h), 0)) {
+            GetModuleFileNameA(h, pathOut, static_cast<DWORD>(pathOutSize));
+            return h;
+        }
+    }
+
+    // Enumerate all loaded modules (covers renamed proxy DLLs).
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                if (me.modBaseSize >= kMaxSigRva + 16 &&
+                    module_matches(reinterpret_cast<uint8_t*>(me.modBaseAddr), me.modBaseSize)) {
+                    HMODULE h = reinterpret_cast<HMODULE>(me.modBaseAddr);
+                    GetModuleFileNameA(h, pathOut, static_cast<DWORD>(pathOutSize));
+                    CloseHandle(snap);
+                    return h;
+                }
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    return nullptr;
 }
 
 void logv(const char* fmt, ...) {
@@ -421,17 +552,21 @@ void ensure_raw_input_fix() {
 // Plugin init
 // ---------------------------------------------------------------------------
 bool install() {
-    initLogPath();
-    HMODULE mod = GetModuleHandleW(L"winmm.dll");
-    if (!mod) {
-        logv("error: winmm.dll not loaded");
-        return false;
-    }
-    g_winmm = reinterpret_cast<uint8_t*>(mod);
+    initPaths();
+    loadConfigFile();
     g_sensitivity = readEnvFloat("FRAMEWARP_SENSITIVITY", g_sensitivity);
     g_mYaw = readEnvFloat("FRAMEWARP_MYAW", g_mYaw);
     g_mPitch = readEnvFloat("FRAMEWARP_MPITCH", g_mPitch);
     g_strength = readEnvFloat("FRAMEWARP_STRENGTH", g_strength);
+
+    char modulePath[MAX_PATH] = {};
+    HMODULE mod = find_optiscaler_module(modulePath, sizeof(modulePath));
+    if (!mod) {
+        logv("error: no matching OptiScaler build found (need v10.0.0-dev a1e0e193 / 20261127_133104). "
+             "Set FRAMEWARP_MODULE if it is loaded under a custom name.");
+        return false;
+    }
+    g_winmm = reinterpret_cast<uint8_t*>(mod);
 
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
@@ -463,9 +598,9 @@ bool install() {
     if (s2 == MH_OK) MH_EnableHook(targets[1]);
     if (s3 == MH_OK) MH_EnableHook(targets[2]);
 
-    logv("Deadlock Frame Warp %s: winmm=%p hooks fillout=%d snf=%d dispatch=%d getrawinputbuffer=%d "
-         "origs=%p/%p/%p sens=%.3f myaw=%.3f mpitch=%.3f strength=%.3f",
-         kVersion, g_winmm, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
+    logv("Deadlock Frame Warp %s: module=%s base=%p hooks fillout=%d snf=%d dispatch=%d "
+         "getrawinputbuffer=%d origs=%p/%p/%p sens=%.3f myaw=%.3f mpitch=%.3f strength=%.3f",
+         kVersion, modulePath, g_winmm, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
          static_cast<int>(s_buf), reinterpret_cast<void*>(g_orig_fillout),
          reinterpret_cast<void*>(g_orig_start_new_frame), reinterpret_cast<void*>(g_orig_dispatch),
          g_sensitivity, g_mYaw, g_mPitch, g_strength);

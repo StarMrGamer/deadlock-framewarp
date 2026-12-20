@@ -18,6 +18,18 @@ Tested on:
 - **OptiScaler:** `v10.0.0-dev (a1e0e193) (20261127_133104)` loaded as `winmm.dll`
 - **Upscaler path:** OptiScaler `VulkanUpscaler=ffx` (FSR/FFX) + `FGInput=upscaler`
 
+### Platform support
+
+| Platform | Status | Notes |
+|---|---|---|
+| **Linux / Proton + Vulkan (AMD RDNA3)** | **Tested** | RX 7800 XT (RADV), CachyOS, Proton-CachyOS, OptiScaler `v10.0.0-dev (a1e0e193) (20261127_133104)`. |
+| **Windows + Vulkan** | **Untested** | Expected to work with the **same OptiScaler build** and `-vulkan`. The plugin auto-detects whichever OptiScaler proxy DLL is loaded (`winmm.dll`, `dxgi.dll`, `d3d12.dll`, `version.dll`, ...) by code signature. The SDL3 `GetRawInputBuffer` fix is not Linux-specific and applies on Windows too. |
+| **NVIDIA (Linux or Windows, Vulkan)** | **Untested** | There is no NVIDIA/NGX-specific path here; it uses OptiScaler's Vulkan Reprojection shader. Keep `VulkanUpscaler=ffx` + `FGInput=upscaler` + `FGOutput=Reprojection` as in the tested config. Native DLSS upscaling bypassing OptiScaler's FFX path may not feed Reprojection. |
+| **DX11 / DX12 renderer** | **Not supported** | This project uses OptiScaler's **Vulkan** `Reprojection_Vk` output only. |
+| **Other OptiScaler builds** | **Not supported** | The plugin validates the expected code bytes at every hook RVA and refuses to hook (logging an error) if the OptiScaler build differs, instead of crashing. |
+
+If you are on a different OptiScaler build, you will need to update the RVAs and the 16-byte signatures in [`src/framewarp.cpp`](src/framewarp.cpp) and rebuild.
+
 This is a **rotation-only mouse warp**:
 
 - Uses OptiScaler's `Reprojection_Vk` late-latched reprojection compute shaders.
@@ -32,12 +44,14 @@ This is a **rotation-only mouse warp**:
 ## Requirements
 
 - A working OptiScaler Vulkan setup for Deadlock (`LoadAsiPlugins=true`, `VulkanUpscaler=ffx`, Vulkan spoofing enabled).
-- The **specific OptiScaler build** listed above. The plugin hooks internal OptiScaler functions at fixed RVAs (`0x83d40`, `0x836d0`, `0x175c80`); another OptiScaler build will need its RVAs updated in [`src/framewarp.cpp`](src/framewarp.cpp).
+- The **specific OptiScaler build** listed above. The plugin hooks internal OptiScaler functions at fixed RVAs and validates 16-byte code signatures before hooking; another OptiScaler build will be rejected with a log error until its RVAs/signatures are updated in [`src/framewarp.cpp`](src/framewarp.cpp).
 - No extra runtime DLLs are needed by the plugin (the build statically links its runtime).
 
 ## Installation
 
 1. **Get the plugin** by building it (see [Build from source](#build-from-source)), or use the `framewarp.asi` artifact from a release.
+
+   On Windows the same steps apply: put `framewarp.asi` in `...\Deadlock\game\bin\win64\OptiScaler\plugins\framewarp.asi` and launch with `-vulkan`. The plugin finds whether OptiScaler is acting as `winmm.dll`, `dxgi.dll`, `d3d12.dll`, etc. by matching build signatures. You can force a module name with `FRAMEWARP_MODULE=dxgi.dll` if needed.
 
 2. Copy `framewarp.asi` into Deadlock's OptiScaler plugins directory:
 
@@ -98,7 +112,7 @@ This is a **rotation-only mouse warp**:
 5. On the first frames, check `framewarp.log` next to `framewarp.asi` (or `FRAMEWARP_LOG`). A working setup logs:
 
    ```text
-   Deadlock Frame Warp 0.1.0: winmm=... hooks fillout=0 snf=0 dispatch=0 ...
+   Deadlock Frame Warp 0.2.2: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
    StartNewFrame -> frame 1
    FilloutReprojectionData #1 ...
    Dispatch calibration: pixelAngle=0.002285 yawPerPixel=0.067212 pitchPerPixel=0.067212
@@ -125,7 +139,12 @@ The plugin matches Deadlock's default mouse settings:
 | warp strength | `1.0` (0 = off, 0.5 = half rotation) | `FRAMEWARP_STRENGTH` |
 | log path | `framewarp.log` beside plugin | `FRAMEWARP_LOG` |
 
-If you change your in-game sensitivity, set `FRAMEWARP_SENSITIVITY` in the game's environment (for example in Steam launch options or your launcher script) so the warp rotation matches what the game camera will actually do.
+If you change your in-game sensitivity, do one of these:
+
+- copy [`config/framewarp.ini`](config/framewarp.ini) next to `framewarp.asi` and edit `Sensitivity` / `MYaw` / `MPitch` / `Strength`; or
+- set `FRAMEWARP_SENSITIVITY`, `FRAMEWARP_MYAW`, `FRAMEWARP_MPITCH`, or `FRAMEWARP_STRENGTH` in the game's environment (for example Steam launch options or your launcher script).
+
+Environment variables override `framewarp.ini`. `Strength=0.5` halves the warp rotation; `Strength=0` keeps all other fixes (including raw input) but disables the warp rotation itself.
 
 Reprojection-related OptiScaler options you can experiment with:
 
@@ -169,6 +188,7 @@ See [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) for the reverse-engineering d
 src/framewarp.cpp                  Plugin source
 include/optiscaler_plugin.h        OptiScaler plugin API header (MIT)
 config/OptiScaler.framewarp.ini    Required OptiScaler settings
+config/framewarp.ini               Optional plugin settings (sensitivity, strength)
 scripts/build.sh                   Cross-build with mingw-w64
 scripts/install.sh                 Copy plugin into OptiScaler/plugins
 docs/HOW_IT_WORKS.md               Technical writeup and offsets
