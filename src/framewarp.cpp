@@ -1,0 +1,304 @@
+// Deadlock Frame Warp for AMD / Vulkan
+//
+// Enables and fixes OptiScaler's Vulkan late-latched Reprojection output for
+// Deadlock's Vulkan renderer (RDNA3 / RADV tested).
+//
+// OptiScaler's Vulkan "upscaler input" Reprojection path has three issues on
+// this game that this ASI plugin works around at runtime:
+//
+//   1. Reproject::FilloutStruct gets no camera basis and asserts inside
+//      XMMatrixRotationAxis. We provide a fixed orthonormal Z-up basis in
+//      IFGFeature::FilloutReprojectionData.
+//   2. InputCollection::startCollectingForFrame is only wired from the D3D
+//      latency-marker hook, so on Vulkan the mouse delta slots are never
+//      reset and accumulate forever. We call it from IFGFeature::StartNewFrame.
+//   3. With no game-camera feed, OptiScaler's auto-calibration stays at
+//      1 pixel-angle per mouse count. Deadlock defaults to sensitivity 0.4
+//      and m_yaw / m_pitch 0.022 deg/count, so we write the matching
+//      calibration into ReprojectionParams in Reproject_Vk::Dispatch.
+//
+// Hook targets are fixed RVAs in the installed OptiScaler build
+// (v10.0.0-dev a1e0e193, 20261127_133104, loaded as winmm.dll):
+//   FilloutReprojectionData  0x083d40
+//   IFGFeature::StartNewFrame 0x0836d0
+//   Reproject_Vk::Dispatch    0x175c80
+// See docs/HOW_IT_WORKS.md for the field layouts and offsets.
+
+#include <windows.h>
+#include "MinHook.h"
+#include "optiscaler_plugin.h"
+
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+constexpr const char* kVersion = "0.1.0";
+
+constexpr uint32_t kRvaFilloutReprojectionData = 0x083d40;
+constexpr uint32_t kRvaStartNewFrame = 0x0836d0;
+constexpr uint32_t kRvaDispatch = 0x175c80;
+constexpr uint32_t kRvaInputCollectionGetInstance = 0x07a990;
+constexpr uint32_t kRvaMutexLock = 0x4ab920;
+constexpr uint32_t kRvaMutexUnlock = 0x4ab930;
+
+uint8_t* g_winmm = nullptr;
+char g_logPath[MAX_PATH] = {};
+float g_sensitivity = 0.4f;
+float g_mYaw = 0.022f;
+float g_mPitch = 0.022f;
+
+float readEnvFloat(const char* name, float def) {
+    char buf[64] = {};
+    DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return def;
+    char* end = nullptr;
+    float v = std::strtof(buf, &end);
+    return end != buf ? v : def;
+}
+
+void initLogPath() {
+    char path[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableA("FRAMEWARP_LOG", path, sizeof(path));
+    if (n > 0 && n < sizeof(path)) {
+        std::strncpy(g_logPath, path, sizeof(g_logPath) - 1);
+        return;
+    }
+    HMODULE self = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&initLogPath), &self) &&
+        self && GetModuleFileNameA(self, path, sizeof(path))) {
+        char* slash = std::strrchr(path, '\\');
+        if (slash) {
+            slash[1] = 0;
+            std::strncat(path, "framewarp.log", sizeof(path) - std::strlen(path) - 1);
+            std::strncpy(g_logPath, path, sizeof(g_logPath) - 1);
+            return;
+        }
+    }
+    std::strncpy(g_logPath, "framewarp.log", sizeof(g_logPath) - 1);
+}
+
+void logv(const char* fmt, ...) {
+    if (!g_logPath[0]) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > static_cast<int>(sizeof(buf) - 2)) n = sizeof(buf) - 2;
+    buf[n++] = '\n';
+    buf[n] = 0;
+
+    HANDLE h = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(h, 0, nullptr, FILE_END);
+    DWORD written = 0;
+    WriteFile(h, buf, static_cast<DWORD>(n), &written, nullptr);
+    CloseHandle(h);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Camera basis for Reproject::FilloutStruct
+// ---------------------------------------------------------------------------
+using PFN_fillout = void(__fastcall*)(void*, void*, int);
+PFN_fillout g_orig_fillout = nullptr;
+volatile long g_fillout_count = 0;
+
+void __fastcall hk_fillout_reproj(void* self, void* data, int fIndex) {
+    if (g_orig_fillout) g_orig_fillout(self, data, fIndex);
+    uint8_t* d = reinterpret_cast<uint8_t*>(data);
+    if (!d) return;
+
+    // FilloutData (OptiScaler v10 Vulkan build):
+    //   0x04 width, 0x08 height, 0x18 cameraVFov, 0x1c cameraAspectRatio
+    //   0x20 up[3], 0x2c right[3], 0x38 forward[3], 0x44 prevForward[3]
+    //   0x50 position[3], 0x60 prevUp[3], 0x6c prevRight[3], 0x78 prevPosition[3]
+    //   0x84 cameraNear, 0x88 cameraFar
+    auto put3 = [&](size_t off, float x, float y, float z) {
+        float* p = reinterpret_cast<float*>(d + off);
+        p[0] = x;
+        p[1] = y;
+        p[2] = z;
+    };
+
+    // Orthonormal Z-up frame: forward +X, up +Z, right +Y. For rotation-only
+    // mouse reprojection only the handedness/orthonormality matters.
+    put3(0x20, 0.0f, 0.0f, 1.0f);  // up
+    put3(0x2c, 0.0f, 1.0f, 0.0f);  // right
+    put3(0x38, 1.0f, 0.0f, 0.0f);  // forward
+    put3(0x44, 1.0f, 0.0f, 0.0f);  // prev forward
+    put3(0x50, 0.0f, 0.0f, 0.0f);  // position
+    put3(0x60, 0.0f, 0.0f, 1.0f);  // prev up
+    put3(0x6c, 0.0f, 1.0f, 0.0f);  // prev right
+    put3(0x78, 0.0f, 0.0f, 0.0f);  // prev position
+
+    float* vfov = reinterpret_cast<float*>(d + 0x18);
+    float* aspect = reinterpret_cast<float*>(d + 0x1c);
+    uint32_t sw = *reinterpret_cast<uint32_t*>(d + 0x04);
+    uint32_t sh = *reinterpret_cast<uint32_t*>(d + 0x08);
+    if (sw && sh) *aspect = static_cast<float>(sw) / static_cast<float>(sh);
+    if (!(*vfov > 0.01f && *vfov < 3.0f)) *vfov = 60.0f * 0.017453292519943295f;
+    *reinterpret_cast<float*>(d + 0x84) = 0.1f;
+    *reinterpret_cast<float*>(d + 0x88) = 100000.0f;
+
+    long n = InterlockedIncrement(&g_fillout_count);
+    if (n <= 2) logv("FilloutReprojectionData #%ld fIndex=%d %ux%u vfov=%.4f", n, fIndex, sw, sh, *vfov);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Reset the mouse delta collection at each new frame
+// ---------------------------------------------------------------------------
+// InputCollection layout in this OptiScaler build:
+//   +0x000 mutex A (8 bytes)         +0x008 mutex B (8 bytes)
+//   +0x010 simToPresentDeltas[8]     (InputDelta = {int32 x, int32 y, uint64 ts} = 16 bytes)
+//   +0x090 inProgressSimToSimDelta   (16 bytes)
+//   +0x0a0 simToSimDeltas[8]         (16 bytes each)
+//   +0x120 cumulativeX / cumulativeY (uint32 each)
+//   +0x128 simStartCumulative[8]     (XMINT2 = 8 bytes each)
+//   +0x168 lastSimFrameId            (uint64)
+//   +0x170 liveSinks vector          (volatile uint64_t** begin/end)
+void start_collecting_for_frame(uint64_t frameId) {
+    if (!g_winmm) return;
+    auto getInst = reinterpret_cast<void*(*)()>(g_winmm + kRvaInputCollectionGetInstance);
+    auto lock = reinterpret_cast<void(*)(void*)>(g_winmm + kRvaMutexLock);
+    auto unlock = reinterpret_cast<void(*)(void*)>(g_winmm + kRvaMutexUnlock);
+    uint8_t* inst = reinterpret_cast<uint8_t*>(getInst());
+    if (!inst) return;
+
+    lock(inst);
+    uint64_t* last = reinterpret_cast<uint64_t*>(inst + 0x168);
+    if (*last == frameId) {
+        unlock(inst);
+        return;
+    }
+    *last = frameId;
+    uint32_t idx = static_cast<uint32_t>(frameId & 7);
+    std::memset(inst + 0x10 + idx * 0x10, 0, 0x10);
+    int32_t cx = *reinterpret_cast<int32_t*>(inst + 0x120);
+    int32_t cy = *reinterpret_cast<int32_t*>(inst + 0x124);
+    int32_t* pp = reinterpret_cast<int32_t*>(inst + 0x128 + idx * 8);
+    pp[0] = cx;
+    pp[1] = cy;
+    unlock(inst);
+
+    lock(inst + 8);
+    std::memcpy(inst + 0xa0 + idx * 0x10, inst + 0x90, 0x10);
+    std::memset(inst + 0x90, 0, 0x10);
+    unlock(inst + 8);
+}
+
+using PFN_start_new_frame = uint64_t(__fastcall*)(void*);
+PFN_start_new_frame g_orig_start_new_frame = nullptr;
+volatile long g_snf_count = 0;
+
+uint64_t __fastcall hk_start_new_frame(void* self) {
+    uint64_t ret = g_orig_start_new_frame ? g_orig_start_new_frame(self) : 0;
+    start_collecting_for_frame(ret);
+    long n = InterlockedIncrement(&g_snf_count);
+    if (n <= 2) logv("StartNewFrame -> frame %llu", static_cast<unsigned long long>(ret));
+    return ret;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Mouse sensitivity calibration
+// ---------------------------------------------------------------------------
+using PFN_dispatch = bool(__fastcall*)(void*, void*, void*, void*, void*, void*, void*, void*);
+PFN_dispatch g_orig_dispatch = nullptr;
+volatile long g_dispatch_count = 0;
+
+bool __fastcall hk_dispatch(void* self, void* cmd, void* params, void* present, void* extent, void* hudless,
+                            void* depth, void* velocity) {
+    uint8_t* p = reinterpret_cast<uint8_t*>(params);
+    if (p) {
+        // ReprojectionParams (OptiScaler v10):
+        //   0x80 Calibration { yawFromX, yawFromY, pitchFromX, pitchFromY }
+        //   0x90 PixelAngle (radians per screen pixel)
+        //   0x9c LateLatch, 0xa0 MouseDelta, 0xa8 SimStartMouse
+        float pa = *reinterpret_cast<float*>(p + 0x90);
+        if (pa > 1e-6f) {
+            const float degToRad = 3.14159265358979323846f / 180.0f;
+            const float kYaw = (g_mYaw * g_sensitivity * degToRad) / pa;
+            const float kPitch = (g_mPitch * g_sensitivity * degToRad) / pa;
+            float* cal = reinterpret_cast<float*>(p + 0x80);
+            cal[0] = kYaw;
+            cal[1] = 0.0f;
+            cal[2] = 0.0f;
+            // Windows raw mouse lLastY is positive downward, while the synthetic
+            // basis' pitch direction is inverted, so pitch uses the negated scale.
+            cal[3] = -kPitch;
+
+            long n = InterlockedIncrement(&g_dispatch_count);
+            if (n <= 2)
+                logv("Dispatch calibration: pixelAngle=%.6f yawPerPixel=%.6f pitchPerPixel=%.6f", pa, kYaw, kPitch);
+        }
+    }
+    if (!g_orig_dispatch) return false;
+    return g_orig_dispatch(self, cmd, params, present, extent, hudless, depth, velocity);
+}
+
+// ---------------------------------------------------------------------------
+// Plugin init
+// ---------------------------------------------------------------------------
+bool install() {
+    initLogPath();
+    HMODULE mod = GetModuleHandleW(L"winmm.dll");
+    if (!mod) {
+        logv("error: winmm.dll not loaded");
+        return false;
+    }
+    g_winmm = reinterpret_cast<uint8_t*>(mod);
+    g_sensitivity = readEnvFloat("FRAMEWARP_SENSITIVITY", g_sensitivity);
+    g_mYaw = readEnvFloat("FRAMEWARP_MYAW", g_mYaw);
+    g_mPitch = readEnvFloat("FRAMEWARP_MPITCH", g_mPitch);
+
+    MH_STATUS st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
+        logv("error: MH_Initialize -> %d", static_cast<int>(st));
+        return false;
+    }
+
+    void* targets[3] = {
+        g_winmm + kRvaFilloutReprojectionData,
+        g_winmm + kRvaStartNewFrame,
+        g_winmm + kRvaDispatch,
+    };
+    MH_STATUS s1 = MH_CreateHook(targets[0], reinterpret_cast<LPVOID>(&hk_fillout_reproj),
+                                 reinterpret_cast<LPVOID*>(&g_orig_fillout));
+    MH_STATUS s2 = MH_CreateHook(targets[1], reinterpret_cast<LPVOID>(&hk_start_new_frame),
+                                 reinterpret_cast<LPVOID*>(&g_orig_start_new_frame));
+    MH_STATUS s3 = MH_CreateHook(targets[2], reinterpret_cast<LPVOID>(&hk_dispatch),
+                                 reinterpret_cast<LPVOID*>(&g_orig_dispatch));
+    if (s1 == MH_OK) MH_EnableHook(targets[0]);
+    if (s2 == MH_OK) MH_EnableHook(targets[1]);
+    if (s3 == MH_OK) MH_EnableHook(targets[2]);
+
+    logv("Deadlock Frame Warp %s: winmm=%p hooks fillout=%d snf=%d dispatch=%d origs=%p/%p/%p "
+         "sens=%.3f myaw=%.3f mpitch=%.3f",
+         kVersion, g_winmm, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
+         reinterpret_cast<void*>(g_orig_fillout), reinterpret_cast<void*>(g_orig_start_new_frame),
+         reinterpret_cast<void*>(g_orig_dispatch), g_sensitivity, g_mYaw, g_mPitch);
+    return s1 == MH_OK && s2 == MH_OK && s3 == MH_OK;
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
+    (void)api;
+    (void)plugin;
+    static bool done = false;
+    if (done) return true;
+    done = true;
+    return install();
+}
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+    (void)reason;
+    return TRUE;
+}
