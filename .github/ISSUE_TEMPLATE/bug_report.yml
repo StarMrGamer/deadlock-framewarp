@@ -1,0 +1,100 @@
+name: Tester report / bug report
+description: Report a test result or bug for Deadlock Frame Warp
+title: "[Tester report] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Offline / sandbox testing only.** Do not use this in online matchmaking.
+        Please include logs and system details — see [TESTING.md](https://github.com/StarMrGamer/deadlock-framewarp/blob/main/TESTING.md).
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux / Proton + Vulkan
+        - Windows + Vulkan
+        - Steam Deck / SteamOS + Vulkan
+        - Other (explain below)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU + driver
+      placeholder: "e.g. RX 7800 XT, Mesa 25.x / RTX 4070, driver 5xx.xx"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS + version
+      placeholder: "e.g. CachyOS, kernel 6.x / Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: proton
+    attributes:
+      label: Proton / Wine version (if Linux)
+      placeholder: "e.g. Proton-CachyOS Latest / GE-Proton..."
+  - type: input
+    id: resolution
+    attributes:
+      label: Resolution, FOV, sensitivity, Strength
+      placeholder: "e.g. 2560x1440, sensitivity 0.4, Strength 1.0"
+    validations:
+      required: true
+  - type: input
+    id: optiscaler
+    attributes:
+      label: OptiScaler version + proxy DLL
+      description: From OptiScaler.log (line starting "OptiScaler v...") plus the proxy filename and size/SHA256
+      placeholder: "v10.0.0-dev (...) (20261127_133104), winmm.dll, ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: mouse
+    attributes:
+      label: Does normal game mouse/camera movement work?
+      options:
+        - "Yes, mouse works normally"
+        - "No, mouse/camera does not move"
+        - "Partially / intermittent"
+    validations:
+      required: true
+  - type: dropdown
+    id: warp
+    attributes:
+      label: Is the warp effect visible?
+      options:
+        - "Yes, but feels too strong / high sensitivity"
+        - "Yes, feels too weak"
+        - "Yes, feels about right"
+        - "Yes, but jittery / snapping"
+        - "No, no visible warp"
+        - "Game crashes / fails to start"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / what did you test?
+      placeholder: "Describe the game mode (offline only), steps, and what you observed."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Paste framewarp.log and relevant OptiScaler.log lines (no game DLLs)
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: I tested offline / in sandbox mode only (not online matchmaking)
+          required: true
+        - label: I understand other OptiScaler builds are unsupported and the plugin may reject them safely
+          required: true

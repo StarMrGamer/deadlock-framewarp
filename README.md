@@ -196,6 +196,19 @@ assets/                            Captured before/after test images
 third_party/minhook/               MinHook source (BSD-2-Clause)
 ```
 
+## Testing / reports
+
+Want to test? See [`TESTING.md`](TESTING.md) and open a **Tester report / bug report** issue with your platform, logs, and settings.
+
+Especially looking for testers on:
+
+- **Windows + Vulkan**
+- **NVIDIA (Linux or Windows) + Vulkan** with `VulkanUpscaler=ffx` + `FGInput=upscaler` + `FGOutput=Reprojection`
+- **Steam Deck / SteamOS / RDNA2** and other AMD GPUs
+- **Other OptiScaler builds** — the plugin rejects unknown builds safely; report the OptiScaler version string and proxy DLL hash if you want support added
+
+**Offline / sandbox testing only — not for online matchmaking.**
+
 ## Credits
 
 - [OptiScaler](https://github.com/optiscaler/OptiScaler) — Vulkan Reprojection, `Reprojection_Vk`, `Reproj_Vk`, `RawInputHook`, `InputCollection`.
