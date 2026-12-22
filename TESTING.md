@@ -20,6 +20,7 @@
 - OptiScaler loaded as a proxy DLL with `LoadAsiPlugins=true`
 - OptiScaler build **`v10.0.0-dev (a1e0e193) (20261127_133104)`**
 - `VulkanUpscaler=ffx`, `FGInput=upscaler`, `FGOutput=Reprojection` (see `config/OptiScaler.framewarp.ini`)
+- **FSR3** selected in the game's video settings (not FSR2). If the log never shows `StartNewFrame`, this is the usual reason
 - `framewarp.asi` in `.../game/bin/win64/OptiScaler/plugins/`
 
 If `framewarp.log` says `no matching OptiScaler build found`, the plugin refused to hook because the loaded OptiScaler does not match the supported build. That is intentional (it avoids crashing an unknown build). Please still report it with the info below.
@@ -30,6 +31,7 @@ If `framewarp.log` says `no matching OptiScaler build found`, the plugin refused
 2. **Windows + Vulkan:** Windows 10/11, AMD/NVIDIA/Intel, `-vulkan`, different OptiScaler proxy names (`winmm.dll`, `dxgi.dll`, etc.). Confirm mouse movement works and the warp responds.
 3. **NVIDIA + Vulkan:** please use `VulkanUpscaler=ffx` + `FGInput=upscaler` + `FGOutput=Reprojection`. Native DLSS bypassing OptiScaler's FFX path may not feed Reprojection.
 4. **Sensitivity / calibration:** check the `auto sensitivity` line in `framewarp.log`. A/B test `Strength=0` vs `Strength=1` via `framewarp.ini` or `FRAMEWARP_STRENGTH`. `Strength=0` keeps your normal mouse input and disables only the warp rotation. If `Strength=1` feels too fast/overshoots or too weak, report your in-game sensitivity and the values you used.
+   Also A/B `EarlyBaseline` in the Frame Warp tab, and include a few `Timing:` lines (`TimingLog=true`).
 5. **Stability:** alt-tab / focus loss and regain, clicking the window, resolution changes, 10+ minutes of play, map transitions, screenshot/recording software.
 6. **HUD/UI:** whether the HUD moves with the warp or stays static (OptiScaler HUDfix is used).
 7. **Performance:** compare frame time/FPS with `Strength=0` vs `Strength=1` if you can.
@@ -68,7 +70,8 @@ Expected startup lines:
 
 ```text
 auto sensitivity: 0.4000 (yScale 1.000) from ...\1422450\remote\cfg\citadel_hero_settings.lst
-Deadlock Frame Warp 0.3.0: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
+anti-lag hook=1 earlyBaseline=1 timingLog=0 zoomScaling=1 orbitShaders=1 orbitCamera=1
+Deadlock Frame Warp 0.4.0: module=... hooks fillout=0 snf=0 dispatch=0 getrawinputbuffer=0 ...
 StartNewFrame -> frame 1 (prepared 1)
 FilloutReprojectionData #1 ... 2560x1440 vfov=...
 raw input fix: ... restored=1

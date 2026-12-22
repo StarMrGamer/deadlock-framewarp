@@ -31,12 +31,18 @@ for src in \
 done
 
 "$CXX" -std=c++17 -O2 -shared \
-  -static-libgcc -static-libstdc++ \
+  -static -static-libgcc -static-libstdc++ \
   -D_WIN32_WINNT=0x0A00 \
   -I"$ROOT/include" \
   -I"$ROOT/third_party/minhook/include" \
   "${OBJS[@]}" "$ROOT/src/framewarp.cpp" \
   -o "$DIST/framewarp.asi" \
   -luser32
+
+# The game folder has no mingw runtime DLLs, so depending on one means the plugin silently fails to load.
+if "${CXX%-g++}-objdump" -p "$DIST/framewarp.asi" | grep -E 'DLL Name: lib(winpthread|gcc|stdc\+\+)'; then
+  echo "error: framewarp.asi depends on a mingw runtime DLL" >&2
+  exit 1
+fi
 
 echo "built: $DIST/framewarp.asi"
